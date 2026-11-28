@@ -66,3 +66,52 @@ if ("IntersectionObserver" in window) {
 
   sections.forEach((section) => sectionObserver.observe(section));
 }
+
+/* ===== Kali Dragon Smooth Cursor Movement ===== */
+
+const kaliDragon = document.querySelector(".dragon-follower");
+
+if (
+  kaliDragon &&
+  window.matchMedia("(hover: hover) and (pointer: fine)").matches &&
+  !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+) {
+  let targetX = 0;
+  let targetY = 0;
+  let currentX = 0;
+  let currentY = 0;
+  let dragonFrame = null;
+
+  document.addEventListener("pointermove", (event) => {
+    targetX = event.clientX;
+    targetY = event.clientY;
+
+    kaliDragon.classList.add("is-active");
+
+    if (!dragonFrame) {
+      dragonFrame = requestAnimationFrame(animateKaliDragon);
+    }
+  });
+
+  document.addEventListener("pointerleave", () => {
+    kaliDragon.classList.remove("is-active");
+  });
+
+  function animateKaliDragon() {
+    currentX += (targetX - currentX) * 0.13;
+    currentY += (targetY - currentY) * 0.13;
+
+    kaliDragon.style.transform =
+      `translate3d(${currentX - 24}px, ${currentY - 24}px, 0)`;
+
+    if (
+      Math.abs(targetX - currentX) > 0.2 ||
+      Math.abs(targetY - currentY) > 0.2
+    ) {
+      dragonFrame = requestAnimationFrame(animateKaliDragon);
+    } else {
+      dragonFrame = null;
+    }
+  }
+}
+
