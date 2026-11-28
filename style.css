@@ -776,3 +776,80 @@ button { font: inherit; }
   }
 }
 
+/* ===== Living Kali Dragon Flight ===== */
+
+.dragon-follower {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 165px;
+  height: 110px;
+  z-index: 9999;
+  overflow: visible;
+  pointer-events: none;
+  opacity: 0;
+  transform-origin: 115px 85px;
+  will-change: transform;
+  transition: opacity 250ms ease;
+}
+
+.dragon-follower.is-active {
+  opacity: 1;
+}
+
+#dragon-body-shadow,
+#dragon-body,
+#dragon-spine {
+  transition: d 100ms linear;
+}
+
+#dragon-wings {
+  transform-origin: -28px -8px;
+  animation: dragon-wing-flap 550ms ease-in-out infinite alternate;
+}
+
+.dragon-wing {
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+}
+
+.dragon-wing-front {
+  animation: dragon-wing-front 550ms ease-in-out infinite alternate;
+}
+
+.dragon-wing-back {
+  animation: dragon-wing-back 550ms ease-in-out infinite alternate;
+}
+
+#dragon-head {
+  transform-origin: 0 0;
+  animation: dragon-head-bob 1.8s ease-in-out infinite;
+}
+
+@keyframes dragon-wing-flap {
+  from { transform: rotate(-9deg); }
+  to { transform: rotate(13deg); }
+}
+
+@keyframes dragon-wing-front {
+  from { transform: scaleY(0.72); }
+  to { transform: scaleY(1.12); }
+}
+
+@keyframes dragon-wing-back {
+  from { transform: scaleY(1.05); }
+  to { transform: scaleY(0.68); }
+}
+
+@keyframes dragon-head-bob {
+  0%, 100% { translate: 0 0; }
+  50% { translate: 0 -2px; }
+}
+
+@media (max-width: 760px), (pointer: coarse),
+       (prefers-reduced-motion: reduce) {
+  .dragon-follower {
+    display: none;
+  }
+}
+
