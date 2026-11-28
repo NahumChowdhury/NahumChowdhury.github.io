@@ -282,9 +282,79 @@
     <p>Designed with care · <span id="current-year">2026</span></p>
     <a href="#home" class="back-to-top">Back to top ↑</a>
   </footer>
-<div class="dragon-follower" aria-hidden="true">
-<img src="./assets/Kali-dragon-icon.svg.webp" alt="Kali Linux dragon">
-</div>
+
+<svg class="dragon-follower" id="dragon-follower"
+     aria-hidden="true"
+     xmlns="http://www.w3.org/2000/svg">
+
+  <defs>
+    <linearGradient id="dragon-scale" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#8BD8FF"/>
+      <stop offset="45%" stop-color="#3189E8"/>
+      <stop offset="100%" stop-color="#174B9B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Flexible body, drawn behind the head -->
+  <path id="dragon-body-shadow" fill="none"
+        stroke="#174B9B" stroke-width="15"
+        stroke-linecap="round" stroke-linejoin="round"/>
+
+  <path id="dragon-body" fill="none"
+        stroke="url(#dragon-scale)" stroke-width="11"
+        stroke-linecap="round" stroke-linejoin="round"/>
+
+  <path id="dragon-spine" fill="none"
+        stroke="#D9F3FF" stroke-width="2.5"
+        stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Animated wings -->
+  <g id="dragon-wings">
+    <path class="dragon-wing dragon-wing-back"
+          d="M -28,-8 Q -55,-55 -105,-53 Q -84,-28 -48,1 Z"
+          fill="#174B9B"/>
+
+    <path class="dragon-wing dragon-wing-front"
+          d="M -28,-8 Q -48,-69 -83,-77 Q -73,-42 -42,5 Z"
+          fill="url(#dragon-scale)"/>
+
+    <path class="dragon-wing dragon-wing-detail"
+          d="M -40,-7 Q -60,-43 -83,-68"
+          fill="none" stroke="#D9F3FF"
+          stroke-width="2" stroke-linecap="round"/>
+  </g>
+
+  <!-- Dragon head -->
+  <g id="dragon-head">
+    <path d="M -28,-10 Q -16,-25 5,-21
+             L 22,-13 L 38,-5 L 30,5
+             Q 15,13 -5,10 L -25,3 Z"
+          fill="url(#dragon-scale)"
+          stroke="#174B9B" stroke-width="2"/>
+
+    <!-- Head crest -->
+    <path d="M -17,-17 Q -24,-37 -42,-42
+             Q -31,-25 -29,-12"
+          fill="#3189E8" stroke="#174B9B" stroke-width="2"/>
+
+    <path d="M -5,-19 Q -7,-35 -20,-45
+             Q -17,-25 -13,-15"
+          fill="#8BD8FF" stroke="#174B9B" stroke-width="1.5"/>
+
+    <!-- Snout -->
+    <path d="M 19,-8 L 42,-4 L 34,4 L 18,4"
+          fill="#8BD8FF" stroke="#174B9B" stroke-width="1.5"/>
+
+    <!-- Eye -->
+    <circle cx="12" cy="-10" r="3.2" fill="#FFFFFF"/>
+    <circle cx="13" cy="-10" r="1.7" fill="#153A72"/>
+
+    <!-- Jaw -->
+    <path d="M 3,7 Q 19,14 34,5"
+          fill="none" stroke="#174B9B" stroke-width="2"/>
+  </g>
+</svg>
+
   <script src="script.js"></script>
 </body>
 </html>
