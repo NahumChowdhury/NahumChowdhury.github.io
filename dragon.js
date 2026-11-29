@@ -1,15 +1,31 @@
-/* ===== White dragon cursor =====
-   A winged white dragon that follows the mouse.
+/* ===== White dragon cursor (physics-based) =====
 
-   - The head chases the cursor and always turns to face it.
-   - Every body segment follows the one in front of it, with a limited
-     bend per joint so the neck and body curve smoothly instead of kinking.
-   - A travelling wave ripples from the neck to the tail (the tail lags a
-     little behind, which gives the whip-like flow).
-   - Two membrane wings flap continuously; flapping is faster and stronger
-     while the dragon is moving, and the wing tips lag behind the shoulders.
-   - Drawn on one fixed, click-through <canvas id="dragon-canvas">.
-   - Switched off for touch devices and for prefers-reduced-motion.        */
+   A slender, serpentine dragon that you steer with the mouse.
+
+   PHYSICS MODEL
+   - Head: a point mass pulled to the cursor by a spring-damper. It has real
+     velocity, acceleration and momentum. Its heading is a second
+     spring-damper (angular velocity + angular damping) that turns toward the
+     direction of travel.
+   - Body: a chain of particles integrated with Verlet integration (inertia)
+     plus air drag, simulated at a fixed 120 Hz step. The drawing interpolates
+     between steps, so it stays smooth at any refresh rate.
+   - Position-based constraints, solved every step:
+       * segment-length constraints keep the body connected (no stretching),
+       * a joint pass limits the turn at every joint (no kinks) and gently
+         eases the spine toward straight; the neck is measured against the
+         head's heading, so the head blends into the neck,
+       * self-collision keeps the body from passing through itself,
+       * neighbour velocity damping makes whip-like motion die out.
+     Movement travels from the head to the tail with a delay; the light tail
+     swings out wider and later on sharp turns.
+   - Swimming: a small sideways force that exists only while the head moves
+     (its phase follows distance travelled, not time).
+   - Wings: two feathered fans. Flap rate and size follow speed and turning,
+     and settle to a slow, tiny movement when the dragon rests.
+
+   Drawn on one fixed, click-through <canvas id="dragon-canvas">.
+   Switched off for touch screens and for prefers-reduced-motion.           */
 
 (() => {
   "use strict";
@@ -31,39 +47,64 @@
   }
 
   /* ---------- settings you can tweak ---------- */
-  const SEGMENTS = 44;       // body length (segments)
-  const SPACING = 7.5;       // distance between segments (px)
-  const FOLLOW_SPEED = 9;    // how quickly the head chases the cursor
-  const TURN_SPEED = 12;     // how quickly the head turns to face the cursor
-  const MAX_BEND = 0.4;      // max bend per joint in radians (smaller = stiffer)
-  const SHOULDER = 8;        // body segment the wings attach to
-  const WING_REAR = 17;      // body segment the rear edge of the wings attaches to
-  const WING_SCALE = 0.9;    // wing size
-  const LIGHT = { x: 0.55, y: 0.83 }; // light direction (shadows fall away from it)
+  const N = 52;              // body particles (long and slender)
+  const L = 6;               // rest length of each segment (px)
+  const STEP = 1 / 120;      // fixed physics time step (s)
+  const ITERATIONS = 6;      // constraint solver passes per step
+
+  const HEAD_K = 230;        // head spring toward the cursor (higher = snappier)
+  const HEAD_C = 27;         // head damping (higher = less overshoot)
+  const HEAD_VMAX = 2600;    // head speed limit (px/s)
+  const TURN_K = 140;        // head turning spring
+  const TURN_C = 21;         // head turning damping
+  const TURN_MAX = 18;       // max head turn rate (rad/s)
+
+  const DRAG = 2.2;          // air drag on the body (1/s): how long momentum lasts
+  const REL_DAMP = 0.06;     // damping of velocity differences between neighbours
+  const BEND_NECK = 0.2;     // max turn per joint near the head (rad)
+  const BEND_BODY = 0.26;    // max turn per joint along the body (rad)
+  const BEND_TAIL = 0.30;    // max turn per joint in the tail (rad)
+  const STRAIGHTEN = 0.035;  // how strongly the spine eases toward straight
+  const SWIM_FORCE = 7500;   // sideways swimming acceleration at full speed
+  const SWIM_WAVE = 0.26;    // wave length along the body (rad per segment)
+  const SWIM_RATE = 0.05;    // wave phase per px travelled by the head
+
+  const LIGHT = { x: 0.55, y: 0.83 };
   const C = {
-    body: "#F6F8FA",
-    bodyEnd: "#E3E8EE",
-    edge: "#7B8795",
-    edgeSoft: "rgba(123, 135, 149, 0.55)",
-    shade: "rgba(112, 127, 148, 0.30)",
+    body: "#FBFCFD",
+    bodyEnd: "#E7ECF1",
+    edge: "#738193",
+    edgeSoft: "rgba(115, 129, 147, 0.7)",
+    shade: "rgba(120, 135, 155, 0.22)",
     light: "rgba(255, 255, 255, 0.95)",
-    shadow: "rgba(25, 35, 55, 0.17)",
-    bone: "#FAFBFD",
-    horn: "#EEE7D6",
-    iris: "#8FD0F2",
-    pupil: "#27313F",
+    shadow: "rgba(25, 35, 55, 0.10)",
+    wash: "rgba(190, 202, 217, 0.15)",
+    featherDark: "rgba(104, 118, 137, 0.62)",
+    featherLight: "rgba(255, 255, 255, 0.97)",
+    horn: "#EFEBDF",
+    eye: "#46535F",
   };
+
+  // Feathered fans (wings). u = forward along the body, v = outward.
+  // Angles are measured from straight out, sweeping backwards.
+  const FANS = [
+    // small hind fan (drawn first, behind)
+    { seg: 25, rear: 32, scale: 0.62, wrist: [4, 11], elbow: [-1, 6], n: 6, a0: 0.1, a1: 1.55, len0: 26, len1: 40, inner: 3, phase: 1.3 },
+    // main wings: narrow and restrained
+    { seg: 9, rear: 19, scale: 1, wrist: [6, 15], elbow: [-1, 8], n: 9, a0: -0.2, a1: 1.5, len0: 30, len1: 50, inner: 4, phase: 0 },
+  ];
   /* -------------------------------------------- */
 
   const TAU = Math.PI * 2;
   const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
-  const lerpAngle = (a, b, t) => a + wrap(b - a) * t;
   const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+  const lerp = (a, b, t) => a + (b - a) * t;
 
   /* ---------- canvas size ---------- */
   let dpr = 1;
   let width = 0;
   let height = 0;
+  let prevBounds = null;
 
   function resize() {
     dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -77,134 +118,287 @@
     prevBounds = null;
   }
 
-  /* ---------- body width profile (half-width in px) ---------- */
+  /* ---------- body width profile (half-width in px): very slender ---------- */
   const WIDTH_KEYS = [
-    [0, 4.6], [0.07, 5.2], [0.16, 7.4], [0.28, 9.4],
-    [0.45, 7.2], [0.65, 4.4], [0.85, 2.3], [1, 0.8],
+    [0, 1.7], [0.04, 2.0], [0.12, 2.9], [0.3, 3.5],
+    [0.5, 2.8], [0.72, 1.8], [0.9, 0.9], [1, 0.3],
   ];
-  const halfW = new Float32Array(SEGMENTS);
-  for (let i = 0; i < SEGMENTS; i++) {
-    const t = i / (SEGMENTS - 1);
+  const halfW = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const t = i / (N - 1);
     let k = 0;
     while (k < WIDTH_KEYS.length - 2 && t > WIDTH_KEYS[k + 1][0]) k++;
     const [t0, w0] = WIDTH_KEYS[k];
     const [t1, w1] = WIDTH_KEYS[k + 1];
     const u = clamp((t - t0) / (t1 - t0), 0, 1);
-    const s = u * u * (3 - 2 * u);
-    halfW[i] = w0 + (w1 - w0) * s;
+    halfW[i] = w0 + (w1 - w0) * (u * u * (3 - 2 * u));
   }
 
-  /* ---------- state ---------- */
-  const pointer = { x: 0, y: 0, seen: false, inside: true };
-  const head = { x: 0, y: 0, angle: 0 };
-  const lead = Array.from({ length: SEGMENTS }, () => ({ x: 0, y: 0 }));   // physics chain
-  const soft = Array.from({ length: SEGMENTS }, () => ({ x: 0, y: 0 }));   // delayed chain
-  const pts = Array.from({ length: SEGMENTS }, () => ({ x: 0, y: 0, a: 0, nx: 0, ny: 0 })); // drawn
-  const edgeA = Array.from({ length: SEGMENTS }, () => ({ x: 0, y: 0 }));
-  const edgeB = Array.from({ length: SEGMENTS }, () => ({ x: 0, y: 0 }));
-  const lo = new Float32Array(SEGMENTS);
-  const hi = new Float32Array(SEGMENTS);
+  /* ---------- physics state ---------- */
+  // Particles 0..N-1 are the body (0 = head).
+  const X = new Float64Array(N);
+  const Y = new Float64Array(N);
+  const OX = new Float64Array(N); // previous positions (Verlet)
+  const OY = new Float64Array(N);
+  const PX = new Float64Array(N); // state before the last step (for interpolation)
+  const PY = new Float64Array(N);
+  const W = new Float64Array(N);  // inverse mass: tail is lighter => more follow-through
+  const BEND = new Float64Array(N);
+  const STIFF = new Float64Array(N);
+  const DAMP = new Float64Array(N);
+  for (let i = 0; i < N; i++) {
+    const t = i / (N - 1);
+    W[i] = i === 0 ? 0 : 1 + 1.4 * Math.pow(t, 1.4);
+    BEND[i] = i < 8 ? BEND_NECK : t > 0.7 ? BEND_TAIL : BEND_BODY;
+    STIFF[i] = STRAIGHTEN * (1 - 0.65 * t);
+    DAMP[i] = Math.exp(-(DRAG * (1.15 - 0.35 * t)) * STEP);
+  }
 
-  let time = 0;
-  let wavePhase = 0;
+  const head = { x: 0, y: 0, vx: 0, vy: 0, angle: 0, omega: 0, pa: 0 };
+  const pointer = { x: 0, y: 0, seen: false, inside: true };
+
+  let travel = 0;       // distance the head has travelled: drives the swim wave
+  let speedSm = 0;      // smoothed speed (fast attack, slow release)
+  let turnSm = 0;       // smoothed |turn rate|
+  let omegaSm = 0;      // smoothed signed turn rate (wing banking)
+  let wingFreq = 2;     // current wing beat rate (rad/s)
+  let wingAmp = 0.1;    // current wing stroke size (rad)
   let wingPhase = 0;
-  let moveEnergy = 0;
+  let renderAngle = 0;  // interpolated head angle used for drawing
+  let acc = 0;
   let alpha = 0;
   let running = false;
   let last = 0;
-  let prevBounds = null;
 
-  // Legs: segment index, side, length, foot position
-  const legs = [
-    { seg: 10, side: -1, len: 19 },
-    { seg: 10, side: 1, len: 19 },
-    { seg: 21, side: -1, len: 17 },
-    { seg: 21, side: 1, len: 17 },
-  ].map((l) => ({ ...l, fx: 0, fy: 0, init: false }));
+  // Drawn pose derived (and interpolated) from the particles
+  const pts = Array.from({ length: N }, () => ({ x: 0, y: 0, a: 0, nx: 0, ny: 0 }));
+  const edgeA = Array.from({ length: N }, () => ({ x: 0, y: 0 }));
+  const edgeB = Array.from({ length: N }, () => ({ x: 0, y: 0 }));
+  const lo = new Float32Array(N);
+  const hi = new Float32Array(N);
 
-  /* Wing skeleton in local units: u = forward along body, v = outward.
-     shoulder, elbow, wrist, then four finger tips fanning backwards. */
-  const WING_SKELETON = [
-    [0, 0], [4, 34], [16, 62],
-    [26, 108], [-8, 118], [-40, 104], [-66, 72],
-  ].map(([u, v]) => [u * WING_SCALE, v * WING_SCALE]);
-  const wings = [-1, 1].map((side) => ({
-    side,
-    path: new Path2D(),
-    p: Array.from({ length: 8 }, () => ({ x: 0, y: 0 })),
-  }));
-
-  /* ---------- the head, built once in local coordinates (faces +x) ---------- */
-  function closedCurve(path, arr) {
-    const n = arr.length;
-    const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-    const m0 = mid(arr[n - 1], arr[0]);
-    path.moveTo(m0[0], m0[1]);
-    for (let i = 0; i < n; i++) {
-      const m = mid(arr[i], arr[(i + 1) % n]);
-      path.quadraticCurveTo(arr[i][0], arr[i][1], m[0], m[1]);
-    }
-    path.closePath();
+  /* ---------- constraint helpers ---------- */
+  // Move particles i and j so their distance becomes `target` (weighted by
+  // inverse mass, scaled by stiffness k).
+  function solvePair(i, j, target, k) {
+    const dx = X[j] - X[i];
+    const dy = Y[j] - Y[i];
+    const d = Math.hypot(dx, dy) || 1e-6;
+    const wsum = W[i] + W[j];
+    if (wsum === 0) return;
+    const s = (k * (d - target)) / (d * wsum);
+    X[i] += dx * s * W[i];
+    Y[i] += dy * s * W[i];
+    X[j] -= dx * s * W[j];
+    Y[j] -= dy * s * W[j];
   }
 
-  const headSkull = new Path2D();
-  (() => {
-    // outline from the snout tip round to the back of the skull ...
-    const top = [
-      [31, 0], [27, -2.6], [21, -4.2], [17, -4.8], [14, -6.8],
-      [8, -8.4], [1, -9.8], [-6, -9.2], [-11, -5.5], [-13, 0],
-    ];
-    // ... then mirrored back along the other side
-    const bottom = top.slice(1, -1).reverse().map(([x, y]) => [x, -y]);
-    closedCurve(headSkull, [...top, ...bottom]);
-  })();
+  /* ---------- one fixed physics step ---------- */
+  function step(h) {
+    // remember the previous state so rendering can interpolate between steps
+    for (let i = 0; i < N; i++) {
+      PX[i] = X[i];
+      PY[i] = Y[i];
+    }
+    head.pa = head.angle;
 
-  const headHorns = [-1, 1].map((s) => {
-    const p = new Path2D();
-    p.moveTo(-5, s * 7);
-    p.quadraticCurveTo(-21, s * 20, -38, s * 11);
-    p.quadraticCurveTo(-22, s * 13, -9, s * 3.5);
-    p.closePath();
-    return p;
-  });
+    // 1) Head: spring-damper toward the cursor (mass with momentum)
+    const dx = pointer.x - head.x;
+    const dy = pointer.y - head.y;
+    head.vx += (HEAD_K * dx - HEAD_C * head.vx) * h;
+    head.vy += (HEAD_K * dy - HEAD_C * head.vy) * h;
+    let sp = Math.hypot(head.vx, head.vy);
+    if (sp > HEAD_VMAX) {
+      head.vx *= HEAD_VMAX / sp;
+      head.vy *= HEAD_VMAX / sp;
+      sp = HEAD_VMAX;
+    }
+    head.x += head.vx * h;
+    head.y += head.vy * h;
+    travel += sp * h;
 
-  const headFins = [-1, 1].map((s) => {
-    const p = new Path2D();
-    p.moveTo(2, s * 9);
-    p.quadraticCurveTo(-4, s * 17, -14, s * 18);
-    p.quadraticCurveTo(-9, s * 12, -9, s * 7);
-    p.closePath();
-    return p;
-  });
+    // 2) Head heading: angular spring-damper toward the direction of travel
+    let target = head.angle;
+    if (sp > 70) target = Math.atan2(head.vy, head.vx);
+    else if (Math.hypot(dx, dy) > 10) target = Math.atan2(dy, dx);
+    head.omega += (TURN_K * wrap(target - head.angle) - TURN_C * head.omega) * h;
+    head.omega = clamp(head.omega, -TURN_MAX, TURN_MAX);
+    head.angle = wrap(head.angle + head.omega * h);
+
+    // 3) Pin the head to its simulated position
+    X[0] = head.x;
+    Y[0] = head.y;
+    OX[0] = X[0];
+    OY[0] = Y[0];
+
+    // 4) Verlet integration of the body (inertia + drag + swimming force).
+    //    Neighbouring segments also damp their velocity difference, which is
+    //    what lets whip-like motion die out from head to tail.
+    const swim = SWIM_FORCE * Math.pow(clamp(sp / 900, 0, 1), 1.6); // gentle when slow
+    const phase = travel * SWIM_RATE;
+    const hh = h * h;
+    let pvx = head.vx * h;
+    let pvy = head.vy * h;
+    for (let i = 1; i < N; i++) {
+      const t = i / (N - 1);
+      let vx = (X[i] - OX[i]) * DAMP[i];
+      let vy = (Y[i] - OY[i]) * DAMP[i];
+      vx += (pvx - vx) * REL_DAMP;
+      vy += (pvy - vy) * REL_DAMP;
+      pvx = vx;
+      pvy = vy;
+      let ax = 0;
+      let ay = 0;
+      if (swim > 1) {
+        const fx = X[i - 1] - X[Math.min(i + 1, N - 1)];
+        const fy = Y[i - 1] - Y[Math.min(i + 1, N - 1)];
+        const fl = Math.hypot(fx, fy) || 1;
+        const s = Math.sin(phase - i * SWIM_WAVE) * swim * Math.pow(t, 0.9);
+        ax = (-fy / fl) * s;
+        ay = (fx / fl) * s;
+      }
+      OX[i] = X[i];
+      OY[i] = Y[i];
+      X[i] += vx + ax * hh;
+      Y[i] += vy + ay * hh;
+    }
+
+    // 5) Constraint solver (position-based dynamics)
+    for (let it = 0; it < ITERATIONS; it++) {
+      if (it % 2 === 0) for (let i = 1; i < N; i++) solvePair(i - 1, i, L, 1);
+      else for (let i = N - 1; i >= 1; i--) solvePair(i - 1, i, L, 1);
+
+    }
+
+    // 6) Self-collision: body parts may not pass through each other
+    for (let i = 0; i < N - 6; i++) {
+      for (let j = i + 6; j < N; j++) {
+        const sx = X[j] - X[i];
+        const sy = Y[j] - Y[i];
+        const minSep = (halfW[i] + halfW[j]) * 0.8 + 2;
+        if (Math.abs(sx) > minSep || Math.abs(sy) > minSep) continue;
+        const d = Math.hypot(sx, sy);
+        if (d < minSep) solvePair(i, j, minSep, 0.5);
+      }
+    }
+
+    // 7) Final pass, head to tail. For every joint:
+    //    - the segment eases toward the straight continuation of the one before
+    //      it (the spine resists bending a little, the tail least),
+    //    - the turn is limited to BEND[i] (no kinks; the neck is measured
+    //      against the head's heading so it blends into the head),
+    //    - the segment is placed at exactly L, so the body never stretches.
+    // the spine is soft while flying and firms up as the dragon comes to rest
+    const relax = 1 + 11 * (1 - clamp(speedSm / 500, 0, 1));
+    let ref = head.angle + Math.PI; // direction "behind" the previous particle
+    for (let i = 1; i < N; i++) {
+      const px = X[i - 1];
+      const py = Y[i - 1];
+      const vx = X[i] - OX[i]; // this step's movement (momentum)
+      const vy = Y[i] - OY[i];
+      // relax toward straight: a position-only easing (no velocity), so the
+      // spine eases out gradually instead of ringing like a spring
+      X[i] += (px + Math.cos(ref) * L - X[i]) * STIFF[i] * relax;
+      Y[i] += (py + Math.sin(ref) * L - Y[i]) * STIFF[i] * relax;
+      const sx = X[i];
+      const sy = Y[i];
+      // joint limit + exact length: also pure projections, so a neck
+      // correction can never spin the whole body.
+      let a = Math.atan2(sy - py, sx - px);
+      const turn = wrap(a - ref);
+      const hit = Math.abs(turn) > BEND[i];
+      a = ref + clamp(turn, -BEND[i], BEND[i]);
+      X[i] = px + Math.cos(a) * L;
+      Y[i] = py + Math.sin(a) * L;
+      // a joint pressed against its limit loses part of its momentum
+      const keep = hit ? 0.55 : 1;
+      OX[i] = X[i] - vx * keep;
+      OY[i] = Y[i] - vy * keep;
+      ref = a;
+    }
+
+    // 8) Movement state used by the wings
+    const rate = sp > speedSm ? 10 : 1.6; // react fast, settle slowly
+    speedSm += (sp - speedSm) * (1 - Math.exp(-rate * h));
+    const om = Math.abs(head.omega);
+    turnSm += (om - turnSm) * (1 - Math.exp(-(om > turnSm ? 10 : 1.6) * h));
+    omegaSm += (head.omega - omegaSm) * (1 - Math.exp(-5 * h));
+  }
+
+
+  function updatePose(k) {
+    // k = how far we are between the last two physics steps (0..1)
+    for (let i = 0; i < N; i++) {
+      pts[i].x = PX[i] + (X[i] - PX[i]) * k;
+      pts[i].y = PY[i] + (Y[i] - PY[i]) * k;
+    }
+    for (let i = 0; i < N; i++) {
+      const a = pts[Math.max(i - 1, 0)];
+      const b = pts[Math.min(i + 1, N - 1)];
+      const ang = Math.atan2(a.y - b.y, a.x - b.x);
+      pts[i].a = ang;
+      pts[i].nx = Math.cos(ang + Math.PI / 2);
+      pts[i].ny = Math.sin(ang + Math.PI / 2);
+    }
+    renderAngle = head.pa + wrap(head.angle - head.pa) * k;
+  }
+
+  function update(dt) {
+    acc += dt;
+    let n = 0;
+    while (acc >= STEP && n < 8) {
+      step(STEP);
+      acc -= STEP;
+      n++;
+    }
+    if (n === 8) acc = 0;
+    updatePose(acc / STEP);
+
+    // Wings: beat rate and stroke size follow speed and turning (kept small);
+    // both ease back down to a slow, tiny movement when the dragon settles.
+    const energy = clamp(speedSm / 900 + turnSm / 12, 0, 1);
+    wingFreq += (2 + 7 * energy - wingFreq) * (1 - Math.exp(-3 * dt));
+    wingAmp += (0.1 + 0.3 * energy - wingAmp) * (1 - Math.exp(-3 * dt));
+    wingPhase += wingFreq * dt;
+
+    alpha += ((pointer.inside ? 1 : 0) - alpha) * (1 - Math.exp(-7 * dt));
+  }
 
   /* ---------- pointer handling ---------- */
   function spawn(x, y) {
-    // Start with the head pointing away from the middle of the screen so the
-    // whole body trails out behind it, toward the middle (always in view).
-    let heading = Math.atan2(y - height / 2, x - width / 2);
+    // The head faces the middle of the page and the whole body is laid out
+    // straight behind it (toward the edge it came from), so a mouse entering
+    // from the side moves "forward" along the dragon's heading.
+    let heading = Math.atan2(height / 2 - y, width / 2 - x);
     if (Math.hypot(x - width / 2, y - height / 2) < 20) heading = -Math.PI / 4;
 
     head.x = x;
     head.y = y;
-    head.angle = heading;
-    for (let i = 0; i < SEGMENTS; i++) {
-      const px = x - Math.cos(heading) * SPACING * i;
-      const py = y - Math.sin(heading) * SPACING * i;
-      lead[i].x = soft[i].x = px;
-      lead[i].y = soft[i].y = py;
+    head.vx = head.vy = 0;
+    head.angle = head.pa = heading;
+    head.omega = 0;
+    for (let i = 0; i < N; i++) {
+      X[i] = OX[i] = PX[i] = x - Math.cos(heading) * L * i;
+      Y[i] = OY[i] = PY[i] = y - Math.sin(heading) * L * i;
     }
-    legs.forEach((l) => { l.init = false; });
+    travel = speedSm = turnSm = omegaSm = 0;
+    wingFreq = 2;
+    wingAmp = 0.1;
+    acc = 0;
     alpha = 0;
-    moveEnergy = 0;
-    refreshPose();
+    updatePose(0);
   }
 
   function onMove(event) {
     if (event.pointerType === "touch") return;
+    const wasAway = !pointer.inside && alpha < 0.05;
     pointer.x = event.clientX;
     pointer.y = event.clientY;
     pointer.inside = true;
-    if (!pointer.seen) {
+    // First appearance, or the mouse came back in somewhere far away while the
+    // dragon had faded out: start fresh at the new spot instead of whipping the
+    // whole body across the screen.
+    if (!pointer.seen || (wasAway && Math.hypot(pointer.x - head.x, pointer.y - head.y) > 200)) {
       pointer.seen = true;
       spawn(pointer.x, pointer.y);
     }
@@ -213,7 +407,7 @@
 
   window.addEventListener("pointermove", onMove, { passive: true });
   document.addEventListener("mouseout", (event) => {
-    if (!event.relatedTarget) pointer.inside = false;
+    if (!event.relatedTarget) pointer.inside = false; // head keeps its last target
   });
   window.addEventListener("blur", () => { pointer.inside = false; });
   window.addEventListener("resize", resize);
@@ -234,101 +428,48 @@
     requestAnimationFrame(frame);
   }
 
-  /* ---------- simulation ---------- */
-  function refreshPose() {
-    // Ripple + final positions + tangents for drawing.
-    for (let i = 0; i < SEGMENTS; i++) {
-      const prev = soft[Math.max(i - 1, 0)];
-      const next = soft[Math.min(i + 1, SEGMENTS - 1)];
-      const ang = Math.atan2(prev.y - next.y, prev.x - next.x);
-      const t = i / (SEGMENTS - 1);
-      const amp = 3 + 9 * moveEnergy;
-      const off = Math.sin(wavePhase - i * 0.46) * amp * Math.pow(t, 1.2) * 1.5;
-      pts[i].x = soft[i].x + Math.cos(ang + Math.PI / 2) * off;
-      pts[i].y = soft[i].y + Math.sin(ang + Math.PI / 2) * off;
+  /* ---------- the head, built once in local coordinates (faces +x) ---------- */
+  function closedCurve(path, arr) {
+    const n = arr.length;
+    const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    const m0 = mid(arr[n - 1], arr[0]);
+    path.moveTo(m0[0], m0[1]);
+    for (let i = 0; i < n; i++) {
+      const m = mid(arr[i], arr[(i + 1) % n]);
+      path.quadraticCurveTo(arr[i][0], arr[i][1], m[0], m[1]);
     }
-    for (let i = 0; i < SEGMENTS; i++) {
-      const a = pts[Math.max(i - 1, 0)];
-      const b = pts[Math.min(i + 1, SEGMENTS - 1)];
-      const ang = Math.atan2(a.y - b.y, a.x - b.x);
-      pts[i].a = ang;
-      pts[i].nx = Math.cos(ang + Math.PI / 2);
-      pts[i].ny = Math.sin(ang + Math.PI / 2);
-    }
+    path.closePath();
   }
 
-  function update(dt) {
-    time += dt;
+  // small, narrow skull with a long muzzle
+  const headSkull = new Path2D();
+  (() => {
+    const top = [
+      [14, 0], [11, -1.2], [7.5, -2.3], [3.2, -3.2], [-1, -3.4], [-4.2, -2.5], [-5.6, 0],
+    ];
+    const bottom = top.slice(1, -1).reverse().map(([x, y]) => [x, -y]);
+    closedCurve(headSkull, [...top, ...bottom]);
+  })();
 
-    // Head glides to the cursor and turns to face it
-    const dx = pointer.x - head.x;
-    const dy = pointer.y - head.y;
-    const dist = Math.hypot(dx, dy);
-    const px = head.x;
-    const py = head.y;
-    const k = 1 - Math.exp(-FOLLOW_SPEED * dt);
-    head.x += dx * k;
-    head.y += dy * k;
-    if (dist > 5) {
-      head.angle = lerpAngle(head.angle, Math.atan2(dy, dx), 1 - Math.exp(-TURN_SPEED * dt));
-    }
+  // two long, slender, swept-back horns
+  const headHorns = [-1, 1].map((s) => {
+    const p = new Path2D();
+    p.moveTo(-1, s * 2.4);
+    p.quadraticCurveTo(-11, s * 7, -24, s * 4.4);
+    p.quadraticCurveTo(-12, s * 4.1, -3.5, s * 1);
+    p.closePath();
+    return p;
+  });
 
-    const speed = Math.hypot(head.x - px, head.y - py) / Math.max(dt, 0.001);
-    moveEnergy += (Math.min(speed / 450, 1) - moveEnergy) * (1 - Math.exp(-4 * dt));
-
-    // Follow-the-leader chain with a limited bend at every joint
-    lead[0].x = head.x;
-    lead[0].y = head.y;
-    let ref = head.angle + Math.PI; // direction "behind" the head
-    for (let i = 1; i < SEGMENTS; i++) {
-      const p = lead[i - 1];
-      const s = lead[i];
-      let a = Math.atan2(s.y - p.y, s.x - p.x);
-      const limit = i === 1 ? 0.55 : MAX_BEND;
-      a = ref + clamp(wrap(a - ref), -limit, limit);
-      s.x = p.x + Math.cos(a) * SPACING;
-      s.y = p.y + Math.sin(a) * SPACING;
-      ref = a;
-    }
-
-    // Delayed copy: the further from the head, the more it lags (flowing tail)
-    soft[0].x = head.x;
-    soft[0].y = head.y;
-    for (let i = 1; i < SEGMENTS; i++) {
-      const t = i / (SEGMENTS - 1);
-      const kk = 1 - Math.exp(-dt * (34 - 20 * t));
-      soft[i].x += (lead[i].x - soft[i].x) * kk;
-      soft[i].y += (lead[i].y - soft[i].y) * kk;
-    }
-
-    wavePhase += dt * (5.5 + 4.5 * moveEnergy);
-    wingPhase += dt * (6.4 + 6 * moveEnergy);
-    refreshPose();
-
-    // Legs plant a foot, then step when the body has moved on
-    legs.forEach((leg) => {
-      const s = pts[leg.seg];
-      const ox = Math.cos(s.a + (Math.PI / 2) * leg.side);
-      const oy = Math.sin(s.a + (Math.PI / 2) * leg.side);
-      const ideal = {
-        x: s.x + ox * leg.len * 1.1 - Math.cos(s.a) * 7,
-        y: s.y + oy * leg.len * 1.1 - Math.sin(s.a) * 7,
-      };
-      if (!leg.init) {
-        leg.fx = ideal.x;
-        leg.fy = ideal.y;
-        leg.init = true;
-      }
-      if (Math.hypot(ideal.x - leg.fx, ideal.y - leg.fy) > leg.len * 0.85) {
-        const step = Math.max(1 - Math.exp(-22 * dt), 0.35);
-        leg.fx += (ideal.x - leg.fx) * step;
-        leg.fy += (ideal.y - leg.fy) * step;
-      }
-    });
-
-    const wantAlpha = pointer.inside ? 1 : 0;
-    alpha += (wantAlpha - alpha) * (1 - Math.exp(-7 * dt));
-  }
+  // tiny cheek spines
+  const headSpines = [-1, 1].map((s) => {
+    const p = new Path2D();
+    p.moveTo(-1.5, s * 3);
+    p.lineTo(-8.5, s * 6.4);
+    p.lineTo(-5, s * 2.2);
+    p.closePath();
+    return p;
+  });
 
   /* ---------- path builders ---------- */
   function curveThrough(path, arr, begin) {
@@ -346,7 +487,7 @@
   const reversed = (arr) => arr.slice().reverse();
 
   function stripPath(loArr, hiArr) {
-    for (let i = 0; i < SEGMENTS; i++) {
+    for (let i = 0; i < N; i++) {
       const p = pts[i];
       edgeA[i].x = p.x + p.nx * halfW[i] * loArr[i];
       edgeA[i].y = p.y + p.ny * halfW[i] * loArr[i];
@@ -360,148 +501,124 @@
     return path;
   }
 
-  /* Wing shape. Points: 0 body edge, 1 elbow, 2 wrist,
-     3..6 finger tips, 7 rear body attach. */
-  function buildWingShape(wing) {
-    const side = wing.side;
-    const sh = pts[SHOULDER];
-    const rear = pts[WING_REAR];
+  /* ---------- drawing ---------- */
+
+  // One feathered fan (a wing) on one side of the body.
+  function drawFan(fan, side) {
+    const sh = pts[fan.seg];
+    const rear = pts[fan.rear];
     const ca = Math.cos(sh.a);
     const sa = Math.sin(sh.a);
     const rdx = rear.x - sh.x;
     const rdy = rear.y - sh.y;
     const rearU = rdx * ca + rdy * sa;
     const rearV = side * (-rdx * sa + rdy * ca);
-    const amp = 0.5 + 0.35 * moveEnergy;
+    const bank = clamp(omegaSm * 0.1, -0.35, 0.35); // outer wing rises in a turn
+    const sc = fan.scale;
 
-    const place = (u, v, out) => {
-      const phi = 0.25 + amp * Math.sin(wingPhase - (0.9 * v) / 100);
+    // wing-local (u forward, v outward) -> screen; raising the wing shortens
+    // its span seen from above and sweeps the tip back; outer parts lag.
+    const place = (u, v) => {
+      const phi = 0.2 + wingAmp * Math.sin(wingPhase + fan.phase - (0.9 * v) / 60) - side * bank;
       const cp = Math.cos(phi);
       const sp = Math.sin(phi);
       const uu = u - 0.28 * v * sp;
       const vv = v * cp;
-      out.x = sh.x + ca * uu - side * sa * vv;
-      out.y = sh.y + sa * uu + side * ca * vv;
+      return [sh.x + ca * uu - side * sa * vv, sh.y + sa * uu + side * ca * vv];
     };
 
-    const p = wing.p;
-    place(0, halfW[SHOULDER] * 0.7, p[0]);
-    for (let k = 1; k < WING_SKELETON.length; k++) {
-      place(WING_SKELETON[k][0], WING_SKELETON[k][1], p[k]);
-    }
-    place(rearU, rearV + halfW[WING_REAR] * 0.6, p[7]);
+    const S = place(0, halfW[fan.seg] * 0.8);
+    const E = place(fan.elbow[0] * sc, fan.elbow[1] * sc);
+    const Wr = place(fan.wrist[0] * sc, fan.wrist[1] * sc);
+    const B = place(rearU, rearV + halfW[fan.rear] * 0.6);
+    const wu = fan.wrist[0] * sc;
+    const wv = fan.wrist[1] * sc;
 
+    const feathers = new Path2D();
+    const tips = [];
+    for (let k = 0; k < fan.n; k++) {
+      const f = k / (fan.n - 1);
+      const th = lerp(fan.a0, fan.a1, f);
+      const len = (fan.len0 + (fan.len1 - fan.len0) * Math.sin(Math.PI * Math.pow(f, 0.8))) * sc;
+      const du = -Math.sin(th);
+      const dv = Math.cos(th);
+      const tip = place(wu + du * len, wv + dv * len);
+      const ctl = place(wu + du * len * 0.5 - Math.cos(th) * len * 0.1, wv + dv * len * 0.5 - Math.sin(th) * len * 0.1);
+      feathers.moveTo(Wr[0], Wr[1]);
+      feathers.quadraticCurveTo(ctl[0], ctl[1], tip[0], tip[1]);
+      tips.push(tip);
+    }
+    // short inner feathers from the elbow, filling toward the body
+    const eu = fan.elbow[0] * sc;
+    const ev = fan.elbow[1] * sc;
+    for (let k = 0; k < fan.inner; k++) {
+      const f = fan.inner === 1 ? 0 : k / (fan.inner - 1);
+      const th = lerp(1.05, 1.9, f);
+      const len = lerp(18, 12, f) * sc;
+      const tip = place(eu - Math.sin(th) * len, ev + Math.cos(th) * len);
+      const ctl = place(eu - Math.sin(th) * len * 0.5 - Math.cos(th) * len * 0.1, ev + Math.cos(th) * len * 0.5 - Math.sin(th) * len * 0.1);
+      feathers.moveTo(E[0], E[1]);
+      feathers.quadraticCurveTo(ctl[0], ctl[1], tip[0], tip[1]);
+    }
+
+    // very light membrane wash between the feather tips
+    const wash = new Path2D();
+    wash.moveTo(S[0], S[1]);
+    wash.lineTo(E[0], E[1]);
+    wash.lineTo(Wr[0], Wr[1]);
+    wash.lineTo(tips[0][0], tips[0][1]);
+    for (let k = 0; k < tips.length; k++) {
+      const a = tips[k];
+      const b = k === tips.length - 1 ? B : tips[k + 1];
+      const pull = k === tips.length - 1 ? 0.1 : 0.25;
+      const mx = (a[0] + b[0]) / 2;
+      const my = (a[1] + b[1]) / 2;
+      wash.quadraticCurveTo(mx + (Wr[0] - mx) * pull, my + (Wr[1] - my) * pull, b[0], b[1]);
+    }
+    wash.closePath();
+    ctx.fillStyle = C.wash;
+    ctx.fill(wash);
+
+    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = C.featherDark;
+    ctx.stroke(feathers);
+    ctx.lineWidth = 0.8;
+    ctx.strokeStyle = C.featherLight;
+    ctx.stroke(feathers);
+
+    // slim arm bones
+    const bones = new Path2D();
+    bones.moveTo(S[0], S[1]);
+    bones.lineTo(E[0], E[1]);
+    bones.lineTo(Wr[0], Wr[1]);
+    ctx.lineWidth = 2.2;
+    ctx.strokeStyle = C.featherDark;
+    ctx.stroke(bones);
+    ctx.lineWidth = 1.1;
+    ctx.strokeStyle = C.featherLight;
+    ctx.stroke(bones);
+  }
+
+  // Small arrow-shaped vertebrae down the spine, as in the reference
+  function vertebrae() {
     const path = new Path2D();
-    path.moveTo(p[0].x, p[0].y);
-    path.lineTo(p[1].x, p[1].y);
-    path.lineTo(p[2].x, p[2].y);
-    path.lineTo(p[3].x, p[3].y);
-    for (let k = 3; k <= 6; k++) {
-      const a = p[k];
-      const b = p[k === 6 ? 7 : k + 1];
-      const pull = k === 6 ? 0.1 : 0.22;
-      const cx = (a.x + b.x) / 2 + (p[2].x - (a.x + b.x) / 2) * pull;
-      const cy = (a.y + b.y) / 2 + (p[2].y - (a.y + b.y) / 2) * pull;
-      path.quadraticCurveTo(cx, cy, b.x, b.y);
+    for (let i = 2; i < N - 4; i++) {
+      const p = pts[i];
+      const fx = Math.cos(p.a);
+      const fy = Math.sin(p.a);
+      const w = halfW[i] * 0.75;
+      path.moveTo(p.x - fx * 1.5 + p.nx * w, p.y - fy * 1.5 + p.ny * w);
+      path.lineTo(p.x + fx * 1.8, p.y + fy * 1.8);
+      path.lineTo(p.x - fx * 1.5 - p.nx * w, p.y - fy * 1.5 - p.ny * w);
     }
-    path.closePath();
-    wing.path = path;
-    wing.lift = (Math.sin(wingPhase) + 1) / 2; // 1 = wing raised
+    return path;
   }
 
-  /* ---------- drawing ---------- */
-  function drawWing(wing) {
-    const p = wing.p;
-    const g = ctx.createLinearGradient(p[0].x, p[0].y, p[4].x, p[4].y);
-    g.addColorStop(0, "#FFFFFF");
-    g.addColorStop(1, "#DCE2EA");
-    ctx.fillStyle = g;
-    ctx.fill(wing.path);
-
-    // raised wing shows its underside: a little darker
-    ctx.fillStyle = `rgba(110, 125, 150, ${0.04 + 0.14 * wing.lift})`;
-    ctx.fill(wing.path);
-
-    ctx.strokeStyle = C.edge;
-    ctx.lineWidth = 1.3;
-    ctx.stroke(wing.path);
-
-    // finger bones (dark edge, then light core)
-    const drawBones = (width, color) => {
-      ctx.strokeStyle = color;
-      ctx.lineWidth = width;
-      ctx.beginPath();
-      ctx.moveTo(p[0].x, p[0].y);
-      ctx.lineTo(p[1].x, p[1].y);
-      ctx.lineTo(p[2].x, p[2].y);
-      for (let k = 3; k <= 6; k++) {
-        ctx.moveTo(p[2].x, p[2].y);
-        ctx.lineTo(p[k].x, p[k].y);
-      }
-      ctx.stroke();
-    };
-    drawBones(3.6, C.edge);
-    drawBones(2, C.bone);
-
-    // small claw at the wrist
-    ctx.strokeStyle = C.edge;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(p[2].x, p[2].y);
-    ctx.lineTo(p[2].x + (p[2].x - p[1].x) * 0.28, p[2].y + (p[2].y - p[1].y) * 0.28);
-    ctx.stroke();
-  }
-
-  function drawLegs() {
-    legs.forEach((leg) => {
-      const s = pts[leg.seg];
-      const sx = s.x + s.nx * leg.side * halfW[leg.seg] * 0.8;
-      const sy = s.y + s.ny * leg.side * halfW[leg.seg] * 0.8;
-      const upper = leg.len * 0.62;
-      const lower = leg.len * 0.62;
-      let dx = leg.fx - sx;
-      let dy = leg.fy - sy;
-      let d = Math.hypot(dx, dy);
-      const reach = upper + lower - 0.5;
-      if (d > reach) {
-        dx *= reach / d;
-        dy *= reach / d;
-        d = reach;
-      }
-      const base = Math.atan2(dy, dx);
-      const cosB = clamp((upper * upper + d * d - lower * lower) / (2 * upper * Math.max(d, 0.01)), -1, 1);
-      const knee = base + Math.acos(cosB) * leg.side;
-      const kx = sx + Math.cos(knee) * upper;
-      const ky = sy + Math.sin(knee) * upper;
-      const fx = sx + dx;
-      const fy = sy + dy;
-
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(kx, ky);
-      ctx.lineTo(fx, fy);
-      ctx.strokeStyle = C.edge;
-      ctx.lineWidth = 5;
-      ctx.stroke();
-      ctx.strokeStyle = C.body;
-      ctx.lineWidth = 3;
-      ctx.stroke();
-
-      const fa = Math.atan2(fy - ky, fx - kx);
-      ctx.strokeStyle = C.edge;
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      for (const off of [-0.55, 0, 0.55]) {
-        ctx.moveTo(fx, fy);
-        ctx.lineTo(fx + Math.cos(fa + off) * 6, fy + Math.sin(fa + off) * 6);
-      }
-      ctx.stroke();
-    });
-  }
-
+  // Fine crest spines along the neck
   function neckSpikes() {
     const path = new Path2D();
-    for (const i of [2, 4, 6]) {
+    for (const i of [3, 5, 7, 9, 11]) {
+      const size = 4.4 - (i - 3) * 0.28;
       for (const sd of [-1, 1]) {
         const a = pts[i];
         const b = pts[i + 1];
@@ -509,10 +626,8 @@
         const e0y = a.y + a.ny * sd * halfW[i];
         const e1x = b.x + b.nx * sd * halfW[i + 1];
         const e1y = b.y + b.ny * sd * halfW[i + 1];
-        const ax = e1x + b.nx * sd * 5.5 - Math.cos(b.a) * 4;
-        const ay = e1y + b.ny * sd * 5.5 - Math.sin(b.a) * 4;
         path.moveTo(e0x, e0y);
-        path.lineTo(ax, ay);
+        path.lineTo(e1x + b.nx * sd * size - Math.cos(b.a) * size * 0.9, e1y + b.ny * sd * size - Math.sin(b.a) * size * 0.9);
         path.lineTo(e1x, e1y);
         path.closePath();
       }
@@ -520,129 +635,91 @@
     return path;
   }
 
+  // Delicate leaf at the tip of the tail
   function tailFin() {
-    const e = pts[SEGMENTS - 1];
+    const e = pts[N - 1];
     const tx = -Math.cos(e.a);
     const ty = -Math.sin(e.a);
     const path = new Path2D();
-    path.moveTo(e.x - tx * 2, e.y - ty * 2);
-    path.quadraticCurveTo(
-      e.x + tx * 9 + e.nx * 11, e.y + ty * 9 + e.ny * 11,
-      e.x + tx * 27, e.y + ty * 27
-    );
-    path.quadraticCurveTo(
-      e.x + tx * 9 - e.nx * 11, e.y + ty * 9 - e.ny * 11,
-      e.x - tx * 2, e.y - ty * 2
-    );
+    path.moveTo(e.x, e.y);
+    path.quadraticCurveTo(e.x + tx * 5 + e.nx * 4, e.y + ty * 5 + e.ny * 4, e.x + tx * 15, e.y + ty * 15);
+    path.quadraticCurveTo(e.x + tx * 5 - e.nx * 4, e.y + ty * 5 - e.ny * 4, e.x, e.y);
     path.closePath();
     return path;
   }
 
-  function chevrons() {
-    const path = new Path2D();
-    for (let i = 3; i < SEGMENTS - 5; i += 2) {
-      const p = pts[i];
-      const fx = Math.cos(p.a);
-      const fy = Math.sin(p.a);
-      const w = halfW[i] * 0.55;
-      const tipX = p.x + fx * 2.4;
-      const tipY = p.y + fy * 2.4;
-      path.moveTo(p.x - fx * 1.6 + p.nx * w, p.y - fy * 1.6 + p.ny * w);
-      path.lineTo(tipX, tipY);
-      path.lineTo(p.x - fx * 1.6 - p.nx * w, p.y - fy * 1.6 - p.ny * w);
-    }
-    return path;
-  }
-
-  function drawHead(shadowOnly) {
+  function drawHead() {
     const h = pts[0];
     ctx.save();
-    if (shadowOnly) {
-      ctx.translate(h.x + 5, h.y + 8);
-      ctx.rotate(head.angle);
-      ctx.fillStyle = C.shadow;
-      headHorns.forEach((p) => ctx.fill(p));
-      ctx.fill(headSkull);
-      ctx.restore();
-      return;
-    }
     ctx.translate(h.x, h.y);
-    ctx.rotate(head.angle);
+    ctx.rotate(renderAngle);
 
-    // horns and cheek fins sit behind the skull
-    headHorns.forEach((p) => {
+    // whiskers swing opposite to the turn
+    const sway = clamp(-head.omega * 1.4, -7, 7);
+    ctx.strokeStyle = C.edgeSoft;
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    for (const s of [-1, 1]) {
+      ctx.moveTo(10.5, s * 0.9);
+      ctx.quadraticCurveTo(-2, s * 3.6 + sway * 0.4, -17, s * 7 + sway);
+    }
+    ctx.stroke();
+
+    ctx.lineWidth = 0.8;
+    for (const s of [0, 1]) {
+      const horn = headHorns[s];
       ctx.fillStyle = C.horn;
-      ctx.fill(p);
+      ctx.fill(horn);
       ctx.strokeStyle = C.edge;
-      ctx.lineWidth = 1.2;
-      ctx.stroke(p);
-    });
-    headFins.forEach((p) => {
-      ctx.fillStyle = "#F1F4F7";
-      ctx.fill(p);
-      ctx.strokeStyle = C.edge;
-      ctx.lineWidth = 1.1;
-      ctx.stroke(p);
-    });
+      ctx.stroke(horn);
+      const spine = headSpines[s];
+      ctx.fillStyle = "#F6F8FA";
+      ctx.fill(spine);
+      ctx.stroke(spine);
+    }
 
-    const g = ctx.createLinearGradient(-13, -10, 18, 10);
+    const g = ctx.createLinearGradient(-5, -3, 12, 3);
     g.addColorStop(0, "#FFFFFF");
-    g.addColorStop(1, "#D9DFE7");
+    g.addColorStop(1, "#DDE3EA");
     ctx.fillStyle = g;
     ctx.fill(headSkull);
     ctx.strokeStyle = C.edge;
-    ctx.lineWidth = 1.4;
+    ctx.lineWidth = 1;
     ctx.stroke(headSkull);
 
-    // brow ridges, nose line
     ctx.strokeStyle = C.edgeSoft;
-    ctx.lineWidth = 1.1;
+    ctx.lineWidth = 0.6;
     ctx.beginPath();
-    for (const s of [-1, 1]) {
-      ctx.moveTo(15, s * 5.2);
-      ctx.quadraticCurveTo(8, s * 7.4, -1, s * 6);
-    }
-    ctx.moveTo(30, 0);
-    ctx.lineTo(8, 0);
+    ctx.moveTo(13, 0);
+    ctx.lineTo(0, 0);
     ctx.stroke();
 
-    // eyes
-    for (const s of [-1, 1]) {
-      ctx.fillStyle = C.iris;
-      ctx.strokeStyle = C.edge;
-      ctx.lineWidth = 0.9;
-      ctx.beginPath();
-      ctx.ellipse(5.5, s * 5, 2.7, 2.1, 0, 0, TAU);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = C.pupil;
-      ctx.beginPath();
-      ctx.ellipse(5.9, s * 5, 0.8, 1.7, 0, 0, TAU);
-      ctx.fill();
-    }
-
-    // nostrils
-    ctx.fillStyle = C.edge;
+    ctx.fillStyle = C.eye;
     for (const s of [-1, 1]) {
       ctx.beginPath();
-      ctx.arc(27.2, s * 1.1, 0.8, 0, TAU);
+      ctx.arc(3.4, s * 1.9, 0.75, 0, TAU);
       ctx.fill();
     }
     ctx.restore();
   }
 
   /* ---------- one frame ---------- */
+  function fillArr(arr, value) {
+    arr.fill(value);
+    return arr;
+  }
+
   function render() {
-    // Only clear the area that was/is covered, not the entire screen
+    // Only clear the area that was and is covered, not the whole screen
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (let i = 0; i < SEGMENTS; i++) {
+    for (let i = 0; i < N; i++) {
       const p = pts[i];
       if (p.x < minX) minX = p.x;
       if (p.x > maxX) maxX = p.x;
       if (p.y < minY) minY = p.y;
       if (p.y > maxY) maxY = p.y;
     }
-    const pad = 150;
+    const pad = 95;
     const b = { x0: minX - pad, y0: minY - pad, x1: maxX + pad, y1: maxY + pad };
     const u = prevBounds
       ? {
@@ -654,42 +731,39 @@
     prevBounds = b;
 
     if (alpha < 0.01) return;
-    ctx.globalAlpha = alpha;
+    ctx.globalAlpha = alpha * 0.97;
 
-    wings.forEach(buildWingShape);
-
-    const bodyPath = stripPath(fill(lo, -1), fill(hi, 1));
-    for (let i = 0; i < SEGMENTS; i++) {
-      const p = pts[i];
-      const dot = p.nx * LIGHT.x + p.ny * LIGHT.y;
+    const bodyPath = stripPath(fillArr(lo, -1), fillArr(hi, 1));
+    for (let i = 0; i < N; i++) {
+      const dot = pts[i].nx * LIGHT.x + pts[i].ny * LIGHT.y;
       lo[i] = clamp(dot * 0.5 - 0.42, -0.97, 0.97);
       hi[i] = clamp(dot * 0.5 + 0.42, -0.97, 0.97);
     }
     const shadePath = stripPath(lo, hi);
-    for (let i = 0; i < SEGMENTS; i++) {
-      const p = pts[i];
-      const dot = p.nx * LIGHT.x + p.ny * LIGHT.y;
+    for (let i = 0; i < N; i++) {
+      const dot = pts[i].nx * LIGHT.x + pts[i].ny * LIGHT.y;
       lo[i] = clamp(-dot * 0.45 - 0.16, -0.97, 0.97);
       hi[i] = clamp(-dot * 0.45 + 0.16, -0.97, 0.97);
     }
     const lightPath = stripPath(lo, hi);
     const finPath = tailFin();
 
-    // soft drop shadows (cheap offset copies, no blur)
+    // faint shadow so it stays readable over text, photos and plain background
     ctx.save();
-    ctx.translate(5, 8);
+    ctx.translate(2, 3);
     ctx.fillStyle = C.shadow;
-    wings.forEach((w) => ctx.fill(w.path));
     ctx.fill(bodyPath);
     ctx.fill(finPath);
     ctx.restore();
-    drawHead(true);
 
-    drawLegs();
-    wings.forEach(drawWing);
+    // wings (hind fans first so the main wings sit in front)
+    FANS.forEach((fan) => {
+      drawFan(fan, -1);
+      drawFan(fan, 1);
+    });
 
     // body
-    const bg = ctx.createLinearGradient(pts[0].x, pts[0].y, pts[SEGMENTS - 1].x, pts[SEGMENTS - 1].y);
+    const bg = ctx.createLinearGradient(pts[0].x, pts[0].y, pts[N - 1].x, pts[N - 1].y);
     bg.addColorStop(0, C.body);
     bg.addColorStop(1, C.bodyEnd);
     ctx.fillStyle = bg;
@@ -699,32 +773,25 @@
     ctx.fillStyle = C.light;
     ctx.fill(lightPath);
     ctx.strokeStyle = C.edge;
-    ctx.lineWidth = 1.3;
+    ctx.lineWidth = 0.9;
     ctx.stroke(bodyPath);
 
     ctx.strokeStyle = C.edgeSoft;
-    ctx.lineWidth = 1;
-    ctx.stroke(chevrons());
+    ctx.lineWidth = 0.7;
+    ctx.stroke(vertebrae());
 
-    // tail fin and neck spikes
-    ctx.fillStyle = "#F4F6F9";
+    ctx.fillStyle = "#F7F9FB";
     ctx.fill(finPath);
     ctx.strokeStyle = C.edge;
-    ctx.lineWidth = 1.3;
+    ctx.lineWidth = 0.8;
     ctx.stroke(finPath);
     const spikes = neckSpikes();
-    ctx.fillStyle = "#F4F6F9";
+    ctx.fillStyle = "#F7F9FB";
     ctx.fill(spikes);
     ctx.stroke(spikes);
 
-    drawHead(false);
+    drawHead();
     ctx.globalAlpha = 1;
-  }
-
-  // helper used for the full-width body ribbon (-1 .. +1)
-  function fill(arr, value) {
-    arr.fill(value);
-    return arr;
   }
 
   function frame(now) {
