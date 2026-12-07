@@ -468,6 +468,12 @@ button { font: inherit; }
   font: 700 28px "Inter", sans-serif;
   letter-spacing: -0.05em;
 }
+.project-subtitle {
+  margin: -4px 0 13px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
 .project-summary {
   max-width: 500px;
   margin: 0;
@@ -495,7 +501,16 @@ button { font: inherit; }
   color: #8B96A3;
   font-size: 11px;
 }
-.project-arrow { color: var(--accent); font-size: 18px; }
+/* Project links: brighter blue accent; underline, size and position unchanged */
+.project-footer a {
+  color: #2F6FB3;
+  transition: color 180ms ease;
+}
+.project-footer a:hover,
+.project-footer a:focus-visible { color: #1E5A9C; }
+.project-arrow { color: #2F6FB3; font-size: 18px; transition: color 180ms ease; }
+.project-footer a:hover + .project-arrow,
+.project-footer a:focus-visible + .project-arrow { color: #1E5A9C; }
 .project-note {
   margin: 16px 0 0;
   color: #87919D;
